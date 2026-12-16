@@ -422,3 +422,141 @@ class TestVectorIndex:
                 await reader.ensure_index(8)
         finally:
             await admin._get_client()[admin._db_name].command("dropUser", user)
+
+
+# ---- PR 4: write path and Atlas error handling -----------------------------
+
+
+def _docs(*texts: str, job: str = "job-1"):
+    from langchain_core.documents import Document
+
+    return [Document(id=f"chunk-{i}", page_content=t, metadata={"job_id": job, "n": i}) for i, t in enumerate(texts)]
+
+
+@pytest.fixture
+def embeddings():
+    from langchain_core.embeddings import DeterministicFakeEmbedding
+
+    return DeterministicFakeEmbedding(size=8)
+
+
+class TestWrites:
+    async def test_add_documents_builds_index_and_stores_chunks(self, atlas_backend, embeddings):
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        assert await backend.add_documents(_docs("alpha", "beta", "gamma")) == 3
+        stored = await backend._collection().find_one({"_id": "chunk-1"})
+        assert stored["text"] == "beta"
+        assert len(stored["embedding"]) == 8
+        assert stored["metadata"] == {"job_id": "job-1", "n": 1}
+        assert backend._index_dimension == 8
+
+    async def test_same_chunks_twice_are_not_duplicated(self, atlas_backend, embeddings):  # 4.5, 1.8
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        await backend.add_documents(_docs("alpha", "beta"))
+        # A re-ingest, or the ingestion helper's retry after a dropped connection, writes the same ids again.
+        assert await backend.add_documents(_docs("alpha", "beta")) == 0
+        assert await backend._collection().count_documents({}) == 2
+
+    async def test_get_documents_by_ids_skips_missing(self, atlas_backend, embeddings):
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        await backend.add_documents(_docs("alpha", "beta"))
+        found = await backend.get_documents_by_ids(["chunk-0", "nope", "chunk-0"])
+        assert [d.id for d in found] == ["chunk-0"]
+        assert found[0].page_content == "alpha"
+
+    async def test_non_english_and_emoji_round_trip(self, atlas_backend, embeddings):  # 4.7
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        texts = ("日本語のテキスト", "Ünïcödé façade", "emoji 🚀🔥 test", "مرحبا بالعالم")
+        await backend.add_documents(_docs(*texts))
+        found = await backend.get_documents_by_ids([f"chunk-{i}" for i in range(4)])
+        assert sorted(d.page_content for d in found) == sorted(texts)
+
+    async def test_more_than_one_batch(self, atlas_backend, embeddings, monkeypatch):
+        monkeypatch.setattr(mongodb, "WRITE_BATCH_SIZE", 3)
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        assert await backend.add_documents(_docs(*(f"t{i}" for i in range(10)))) == 10
+        assert await backend._collection().count_documents({}) == 10
+
+    async def test_chunk_over_16mb_gets_clear_error(self, atlas_backend, embeddings):  # 3.3
+        from lfx.base.knowledge_bases.backends.base import BackendConfigurationError
+
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        with pytest.raises(BackendConfigurationError, match="16 MB"):
+            await backend.add_documents(_docs("x" * (17 * 1024 * 1024)))
+
+    async def test_needs_an_embedding_function(self, atlas_backend):
+        with pytest.raises(ValueError, match="embedding function"):
+            await atlas_backend().add_documents(_docs("alpha"))
+
+
+class TestWriteErrors:
+    """Which Atlas failures stop ingestion at once, and which the ingestion helper retries."""
+
+    def _bulk_error(self, code: int, errmsg: str):
+        from pymongo.errors import BulkWriteError
+
+        return BulkWriteError({"writeErrors": [{"index": 0, "code": code, "errmsg": errmsg}]})
+
+    @pytest.mark.parametrize(
+        ("code", "errmsg", "expected"),
+        [
+            (8000, "you are over your space quota, using 513 MB of 512 MB", "storage is full"),  # 3.5 on M0
+            (14031, "Out of disk space", "storage is full"),  # 3.5 on a dedicated tier
+            (13, "not authorized on lf to execute command { update: ... }", "needs readWrite"),  # 2.1
+        ],
+    )
+    def test_permanent_errors_become_configuration_errors(self, code, errmsg, expected):
+        mapped = make_backend("mongodb://h")._write_error(self._bulk_error(code, errmsg))
+        assert expected in str(mapped)
+        assert errmsg not in str(mapped)
+
+    def test_throttling_is_left_for_the_retry_loop(self):  # 3.4
+        from pymongo.errors import OperationFailure
+
+        throttled = OperationFailure("rate limit exceeded for this tier", code=8000)
+        assert make_backend("mongodb://h")._write_error(throttled) is None
+
+    async def test_dropped_connection_is_retried_without_duplicates(
+        self, atlas_backend, embeddings, monkeypatch
+    ):  # 1.8
+        """Run the real ingestion helper: the first write drops mid-batch, the retry finishes it."""
+        from langflow.api.utils import kb_helpers
+        from pymongo.asynchronous.collection import AsyncCollection
+        from pymongo.errors import AutoReconnect
+
+        real_bulk_write = AsyncCollection.bulk_write
+        calls = {"n": 0}
+
+        async def flaky_bulk_write(self, ops, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await real_bulk_write(self, ops[:2], **kwargs)  # half the batch lands, then the line drops
+                msg = "connection closed"
+                raise AutoReconnect(msg)
+            return await real_bulk_write(self, ops, **kwargs)
+
+        monkeypatch.setattr(AsyncCollection, "bulk_write", flaky_bulk_write)
+        monkeypatch.setattr(kb_helpers, "EXPONENTIAL_BACKOFF_MULTIPLIER", 0)
+
+        class _NeverCancelled:
+            async def get_job_by_job_id(self, _job_id):
+                return None
+
+        async def not_cancelled(*_args):
+            return False
+
+        monkeypatch.setattr(kb_helpers.KBIngestionHelper, "is_job_cancelled", staticmethod(not_cancelled))
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        result = await kb_helpers.KBIngestionHelper.write_documents_to_backend(
+            documents=_docs("a", "b", "c", "d"), backend=backend, task_job_id=uuid4(), job_service=_NeverCancelled()
+        )
+        assert calls["n"] == 2
+        assert result.processed == 4
+        assert await backend._collection().count_documents({}) == 4

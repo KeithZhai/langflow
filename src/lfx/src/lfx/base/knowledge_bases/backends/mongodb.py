@@ -28,6 +28,7 @@ from lfx.base.knowledge_bases.backends.base import (
     BackendConfigurationError,
     BackendType,
     BaseVectorStoreBackend,
+    IngestedDocument,
     TestConnectionResult,
 )
 from lfx.base.knowledge_bases.backends.destination_policy import enforce_kb_destination
@@ -36,6 +37,7 @@ from lfx.log.logger import logger
 from lfx.utils.ssrf_protection import SSRFProtectionError, validate_connector_hostname_for_ssrf
 
 if TYPE_CHECKING:
+    from langchain_core.documents import Document
     from langchain_core.vectorstores import VectorStore
 
 DEFAULT_URI_VARIABLE = "MONGODB_ATLAS_URI"
@@ -56,6 +58,13 @@ EMBEDDING_FIELD = "embedding"
 FILTER_FIELDS = (METADATA_KEY_JOB_ID, "session_id", "end_user_id", "flow_id")
 # Langflow's metric names for each Atlas similarity.
 _METRICS = {"cosine": "cosine", "euclidean": "l2", "dotProduct": "inner_product"}
+# Chunks per bulk write. Small enough that a retry after a dropped connection is cheap.
+WRITE_BATCH_SIZE = 500
+# Out of disk on a dedicated cluster. A shared tier says "over your space quota" with
+# Atlas's generic 8000 instead, which it also uses for throttling, so the text decides.
+_OUT_OF_DISK_CODE = 14031
+# The server's "document over 16 MB" (BSONObjectTooLarge); pymongo raises DocumentTooLarge when it sees it first.
+_TOO_LARGE_CODE = 10334
 # Atlas builds an index in the background. Wait this long on the first upload before writing anyway.
 INDEX_READY_TIMEOUT_S = 60
 
@@ -224,8 +233,88 @@ class MongoDBBackend(BaseVectorStoreBackend):
         return self._client
 
     def _build_vector_store(self) -> VectorStore:
-        msg = "MongoDB Atlas reads and writes are not available in this build yet."
+        # This backend talks to Atlas through pymongo directly and overrides every method
+        # that would use a LangChain store, so there is no store to build.
+        msg = "MongoDBBackend has no LangChain vector store; use the backend's own methods."
         raise NotImplementedError(msg)
+
+    async def add_documents(self, docs: list[Document]) -> int | None:
+        """Embed ``docs`` and upsert them. Returns how many chunks were new."""
+        if not docs:
+            return 0
+        await self.ensure_ready()
+        if self.embedding_function is None:
+            msg = "An embedding function is required to add documents to MongoDB Atlas."
+            raise ValueError(msg)
+        vectors = await self.embedding_function.aembed_documents([doc.page_content for doc in docs])
+        embedded = [
+            IngestedDocument(id=doc.id, content=doc.page_content, metadata=doc.metadata, embedding=list(vector))
+            for doc, vector in zip(docs, vectors, strict=True)
+        ]
+        await self.add_embedded_documents(embedded)
+        return self._last_upserted
+
+    async def _write_embedded(self, ids: list[str], docs: list[IngestedDocument]) -> None:
+        """Upsert chunks by id, so writing the same chunk twice (a retry, a re-ingest) never duplicates it."""
+        from pymongo import ReplaceOne
+        from pymongo.errors import BulkWriteError, DocumentTooLarge, OperationFailure
+
+        await self.ensure_index(len(docs[0].embedding or ()))
+        self._last_upserted = 0
+        for start in range(0, len(docs), WRITE_BATCH_SIZE):
+            ops = [
+                ReplaceOne(
+                    {"_id": chunk_id},
+                    {"text": doc.content, EMBEDDING_FIELD: doc.embedding, "metadata": doc.metadata or {}},
+                    upsert=True,
+                )
+                for chunk_id, doc in zip(
+                    ids[start : start + WRITE_BATCH_SIZE], docs[start : start + WRITE_BATCH_SIZE], strict=False
+                )
+            ]
+            try:
+                # Unordered: one bad chunk doesn't stop the rest of the batch.
+                result = await self._collection().bulk_write(ops, ordered=False)
+            except (BulkWriteError, DocumentTooLarge, OperationFailure) as exc:
+                if (permanent := self._write_error(exc)) is None:
+                    raise  # transient: the ingestion helper retries it
+                raise permanent from exc
+            self._last_upserted += result.upserted_count
+
+    def _write_error(self, exc: Exception) -> BackendConfigurationError | None:
+        """Map a permanent write failure to a short BackendConfigurationError, or None to retry it.
+
+        Network drops and throttling are left as they are, so the ingestion helper's backoff
+        retries them; upserts by id make those retries safe. Atlas's raw text goes to the log only.
+        """
+        from pymongo.errors import BulkWriteError, DocumentTooLarge
+
+        codes = (
+            {e.get("code") for e in exc.details.get("writeErrors", [])} if isinstance(exc, BulkWriteError) else set()
+        )
+        codes.add(getattr(exc, "code", None))
+        if isinstance(exc, DocumentTooLarge) or _TOO_LARGE_CODE in codes:
+            msg = "A chunk is larger than MongoDB's 16 MB document limit. Use a smaller chunk size."
+        elif _OUT_OF_DISK_CODE in codes or "space quota" in str(exc).lower():
+            msg = "MongoDB Atlas refused the write: the cluster's storage is full."
+        elif _UNAUTHORIZED_CODE in codes:
+            msg = "The MongoDB Atlas user can't write to this database. It needs readWrite."
+        else:
+            return None
+        logger.error("MongoDB Atlas write failed for KB %s: %s", self.kb_name, exc)
+        return BackendConfigurationError(msg)
+
+    async def get_documents_by_ids(self, ids: list[str]) -> list[Document]:
+        """Read chunks by id. Ingestion uses this to skip chunks it already stored."""
+        from langchain_core.documents import Document
+
+        if not ids:
+            return []
+        await self.ensure_ready()
+        cursor = self._collection().find({"_id": {"$in": list(dict.fromkeys(ids))}}, {EMBEDDING_FIELD: 0})
+        return [
+            Document(id=d["_id"], page_content=d.get("text", ""), metadata=d.get("metadata", {})) async for d in cursor
+        ]
 
     async def test_connection(self) -> TestConnectionResult:
         """Ping the cluster and list the database's collections, with a plain-words error on failure."""
