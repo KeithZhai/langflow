@@ -117,7 +117,9 @@ class MongoDBBackend(BaseVectorStoreBackend):
         except Exception as exc:  # noqa: BLE001 — every failure becomes a result, never a 500
             # The raw error goes to the server log only. pymongo never puts the password in it.
             logger.warning("MongoDB Atlas test connection failed: %s: %s", type(exc).__name__, exc)
-            return TestConnectionResult(ok=False, message=_explain(exc), details={"type": type(exc).__name__})
+            return TestConnectionResult(
+                ok=False, message=explain_connection_error(exc), details={"type": type(exc).__name__}
+            )
         return TestConnectionResult(ok=True, message=f"Connected to MongoDB Atlas database {self._db_name!r}")
 
     async def teardown(self) -> None:
@@ -128,7 +130,7 @@ class MongoDBBackend(BaseVectorStoreBackend):
         self._vector_store = None
 
 
-def _explain(exc: Exception) -> str:
+def explain_connection_error(exc: Exception) -> str:
     """Turn a connection failure into a message that is safe to show and says what to fix."""
     if isinstance(exc, ValueError):  # our own config and SSRF messages, already safe
         return str(exc)
