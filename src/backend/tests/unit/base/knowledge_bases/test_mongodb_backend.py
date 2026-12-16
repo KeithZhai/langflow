@@ -695,3 +695,109 @@ class TestSearch:
         searchable.embedding_function = DeterministicFakeEmbedding(size=16)
         with pytest.raises(BackendConfigurationError, match="8-dimension"):
             await searchable.similarity_search("x", k=1)
+
+
+# ---- PR 6: lifecycle: delete, count, size, teardown ------------------------
+
+
+async def _search_indexes(backend: MongoDBBackend) -> list[dict]:
+    return [i async for i in await backend._collection().list_search_indexes()]
+
+
+class TestLifecycle:
+    async def test_count_and_read_only_count(self, atlas_backend, embeddings):
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        assert await backend.read_only_count() is None  # nothing uploaded, nothing created
+        assert await backend.count() == 0
+        assert await backend.read_only_count() is None  # count() didn't create the collection either
+        await backend.add_documents(_docs("a", "b", "c"))
+        assert await backend.count() == 3
+        assert await backend.read_only_count() == 3
+
+    async def test_storage_size(self, atlas_backend, embeddings):
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        assert await backend.storage_size_bytes() == 0  # no collection yet: unknown, not an error
+        await backend.add_documents(_docs(*(f"chunk number {i}" for i in range(50))))
+        assert await backend.storage_size_bytes() > 0
+
+    async def test_delete_by_job_removes_only_that_job(self, atlas_backend, embeddings):
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        await backend.add_documents(_docs("a", "b", job="job-1"))
+        from langchain_core.documents import Document
+
+        await backend.add_documents([Document(id="other", page_content="c", metadata={"job_id": "job-2"})])
+        await backend.delete_by({"job_id": "job-1"})
+        assert [d["_id"] async for d in backend._collection().find({})] == ["other"]
+
+    async def test_delete_by_end_user_and_session(self, searchable):  # 8.4
+        await searchable.delete_by({"end_user_id": "u1"})
+        assert await searchable.count() == 3
+        assert await searchable._collection().count_documents({"metadata.end_user_id": "u1"}) == 0
+        await searchable.delete_by({"session_id": "s2"})
+        assert {d["_id"] async for d in searchable._collection().find({})} == {"c5"}
+
+    async def test_empty_filter_deletes_nothing(self, searchable):
+        await searchable.delete_by({})
+        assert await searchable.count() == 6
+
+    async def test_delete_by_refuses_injection(self, searchable):  # 4.4
+        with pytest.raises(ValueError, match="filter"):
+            await searchable.delete_by({"session_id": {"$exists": True}})
+        assert await searchable.count() == 6
+
+    async def test_delete_collection_leaves_nothing_behind(self, atlas_backend, embeddings):  # 5.1
+        backend = atlas_backend()
+        backend.embedding_function = embeddings
+        await backend.add_documents(_docs("a", "b"))
+        await backend.delete_collection()
+        db = backend._get_client()[backend._db_name]
+        assert backend.collection_name not in await db.list_collection_names()
+        assert await _search_indexes(backend) == []
+        assert await backend.read_only_count() is None
+        await backend.delete_collection()  # deleting twice is fine
+
+    async def test_new_upload_after_delete_builds_a_fresh_index(self, atlas_backend):
+        from langchain_core.embeddings import DeterministicFakeEmbedding
+
+        backend = atlas_backend()
+        backend.embedding_function = DeterministicFakeEmbedding(size=8)
+        await backend.add_documents(_docs("a"))
+        await backend.delete_collection()
+        backend.embedding_function = DeterministicFakeEmbedding(size=16)  # a new model is fine on an empty KB
+        await backend.add_documents(_docs("a"))
+        fields = (await _search_indexes(backend))[0]["latestDefinition"]["fields"]
+        assert next(f for f in fields if f["type"] == "vector")["numDimensions"] == 16
+
+    async def test_index_deleted_by_hand_is_reported_then_rebuilt(self, atlas_backend, embeddings):  # 5.3
+        import asyncio
+
+        from lfx.base.knowledge_bases.backends.base import BackendConfigurationError
+
+        owner = uuid4()
+        backend = atlas_backend(user_id=owner)
+        backend.embedding_function = embeddings
+        await backend.add_documents(_docs("a", "b"))
+        await backend._collection().drop_search_index(mongodb.INDEX_NAME)
+        for _ in range(60):  # Atlas drops search indexes in the background
+            if not await _search_indexes(backend):
+                break
+            await asyncio.sleep(0.5)
+        with pytest.raises(BackendConfigurationError, match="index is missing"):
+            await backend.similarity_search("a", k=1)
+        # The next upload (a fresh backend, as each request gets) rebuilds it.
+        again = atlas_backend(user_id=owner)
+        again.embedding_function = embeddings
+        await again.add_documents(_docs("a", "b", "c"))
+        await _wait_searchable(again, 3)
+        assert len(await again.similarity_search("a", k=5)) == 3
+
+    async def test_teardown_is_safe_twice_and_before_use(self, atlas_backend):
+        backend = atlas_backend()
+        await backend.teardown()
+        await backend.ensure_ready()
+        await backend.count()
+        await backend.teardown()
+        await backend.teardown()
